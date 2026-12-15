@@ -42,6 +42,8 @@ Set-StrictMode -Version 2.0
 
 $script:SchemaVersion = 1
 $script:ScriptPath = $MyInvocation.MyCommand.Path
+$script:ScriptBaseName = 'pc_session_snapshot'
+if ($script:ScriptPath) { $script:ScriptBaseName = [IO.Path]::GetFileNameWithoutExtension($script:ScriptPath) }
 
 # ---------------------------------------------------------------------------
 # Snapshot storage
@@ -82,11 +84,29 @@ function Read-Snapshot {
     if ($version -ne $script:SchemaVersion) {
         throw "Unsupported snapshot SchemaVersion '$version' in $Path (expected $script:SchemaVersion)."
     }
+    foreach ($prop in 'Windows', 'Monitors') {
+        if ($snap.PSObject.Properties[$prop]) { $snap.$prop = ConvertFrom-JsonArray $snap.$prop }
+    }
     foreach ($w in @($snap.Windows)) {
-        # ConvertFrom-Json can turn arrays into scalars or $null; normalise.
-        $w.Files = @($w.Files | Where-Object { $_ })
+        if ($w.PSObject.Properties['Files']) {
+            $w.Files = @((ConvertFrom-JsonArray $w.Files) | Where-Object { $_ })
+        }
     }
     $snap
+}
+
+function ConvertFrom-JsonArray {
+    # Windows PowerShell 5.1 can write a list as {"value":[...],"Count":n}; ConvertFrom-Json can
+    # also turn a one-item list into a scalar or an empty one into $null. Always return an array.
+    param($Value)
+    if ($null -eq $Value) { return , @() }
+    if ($Value -is [System.Management.Automation.PSCustomObject]) {
+        $names = @($Value.PSObject.Properties | ForEach-Object { $_.Name })
+        if ($names.Count -eq 2 -and $names -contains 'value' -and $names -contains 'Count') {
+            return , @($Value.value)
+        }
+    }
+    , @($Value)
 }
 
 function Get-SnapshotFile {
@@ -486,6 +506,8 @@ function Test-WindowIncluded {
         if ($x -and $proc -eq (Get-NormalizedProcessName $x)) { return $false }
     }
     if ($proc -eq 'applicationframehost' -and -not $Window.AppUserModelId) { return $false }
+    # The console running this script: replaying it would run save/restore again.
+    if ($Window.CommandLine -and $Window.CommandLine -match [regex]::Escape($script:ScriptBaseName)) { return $false }
     $true
 }
 
@@ -616,7 +638,9 @@ function Get-WindowFiles {
         if ($f) { return @($f) }
         return @()
     }
-    $f = Find-FileInTitle $Window.Title $RecentMap
+    $f = $null
+    # Browser tab titles name web pages, not local files.
+    if ($script:Browsers -notcontains $proc) { $f = Find-FileInTitle $Window.Title $RecentMap }
     if (-not $f) { $f = Get-FileArgFromCommandLine $Window.CommandLine }
     if ($f) { return @($f) }
     @()
@@ -702,6 +726,7 @@ function Save-Snapshot {
 # ---------------------------------------------------------------------------
 
 $script:ChromiumBrowsers = @('chrome', 'msedge', 'brave', 'vivaldi')
+$script:Browsers = $script:ChromiumBrowsers + @('firefox', 'opera', 'iexplore')
 $script:UnreadableReason = 'Program path unreadable (elevated or protected process)'
 
 function Get-WindowMatchKey {
@@ -747,6 +772,17 @@ function Get-LaunchPlan {
             $launches.Add((New-LaunchItem 'Folder' 'explorer.exe' ('"{0}"' -f $w.FolderPath) $key))
             continue
         }
+        $files = @($w.Files | Where-Object { $_ })
+        if ($files.Count -and ($w.AppUserModelId -or -not $w.ExePath)) {
+            # Store apps can't be started by path; let Windows open each file with its default app.
+            foreach ($f in $files) {
+                $key = 'file:|' + $f.ToLowerInvariant()
+                if ($seen.ContainsKey($key)) { continue }
+                $seen[$key] = $true
+                $launches.Add((New-LaunchItem 'File' $f '' $key))
+            }
+            continue
+        }
         if ($w.AppUserModelId) {
             $key = 'aumid:' + $w.AppUserModelId.ToLowerInvariant()
             if ($seen.ContainsKey($key) -or $runningApps -contains $w.AppUserModelId.ToLowerInvariant()) { continue }
@@ -758,7 +794,6 @@ function Get-LaunchPlan {
             $skipped.Add([pscustomobject]@{ Window = $w; Reason = $script:UnreadableReason })
             continue
         }
-        $files = @($w.Files | Where-Object { $_ })
         if ($files.Count) {
             foreach ($f in $files) {
                 $key = 'file:' + $w.ExePath.ToLowerInvariant() + '|' + $f.ToLowerInvariant()
@@ -772,9 +807,13 @@ function Get-LaunchPlan {
         if ($seen.ContainsKey($key) -or $runningExes -contains $w.ExePath.ToLowerInvariant()) { continue }
         $seen[$key] = $true
         $arguments = Get-ArgumentString $w.CommandLine
-        if ($script:ChromiumBrowsers -contains (Get-NormalizedProcessName $w.ProcessName) -and
-            $arguments -notmatch '--restore-last-session') {
-            $arguments = ($arguments + ' --restore-last-session').Trim()
+        if ($script:ChromiumBrowsers -contains (Get-NormalizedProcessName $w.ProcessName)) {
+            # The captured process may be a background one (--no-startup-window, Startup Boost):
+            # keep only the profile and ask for a window with the last session.
+            $kept = @(Split-CommandLine $w.CommandLine | Select-Object -Skip 1 |
+                Where-Object { $_ -like '--profile-directory=*' } |
+                ForEach-Object { '--profile-directory="{0}"' -f $_.Substring('--profile-directory='.Length) })
+            $arguments = (@($kept) + '--restore-last-session') -join ' '
         }
         $launches.Add((New-LaunchItem 'Exe' $w.ExePath $arguments $key))
     }
@@ -856,10 +895,16 @@ function Set-WindowFromSaved {
     [void][PcSnap.Native]::SetPlacement([IntPtr][int64]$LiveWindow.Hwnd, $show, $rect)
 }
 
+function Get-VanishedPlacements {
+    # Windows that were placed but have since closed, such as an app's splash screen.
+    param([hashtable]$Placed, [int64[]]$LiveHwnds = @())
+    @($Placed.Keys | Where-Object { $LiveHwnds -notcontains [int64]$_ })
+}
+
 function Restore-Snapshot {
     param([string]$Path, [int]$TimeoutSeconds = 45, [string[]]$Exclude = @(), [switch]$WhatIf)
     $snap = Read-Snapshot -Path $Path
-    $saved = @($snap.Windows)
+    $saved = @($snap.Windows | Where-Object { Test-WindowIncluded $_ $Exclude })
 
     $runningExes = @(); $runningApps = @(); $openFolders = @()
     if (-not $WhatIf -or (Test-IsWindows)) {
@@ -902,6 +947,10 @@ function Restore-Snapshot {
     $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
     while ($true) {
         $live = @((Get-LiveWindowsWithFolders -Exclude $Exclude).Windows)
+        foreach ($h in @(Get-VanishedPlacements -Placed $placed -LiveHwnds @($live | ForEach-Object { [int64]$_.Hwnd }))) {
+            $pending.Add($placed[$h].Saved)
+            $placed.Remove($h)
+        }
         $free = @($live | Where-Object { -not $placed.ContainsKey([int64]$_.Hwnd) })
         foreach ($m in @(Select-WindowMatches -Saved $pending.ToArray() -Live $free)) {
             Set-WindowFromSaved -LiveWindow $m.Live -SavedWindow $m.Saved -Monitors $monitors

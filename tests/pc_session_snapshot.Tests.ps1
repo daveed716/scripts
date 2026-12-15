@@ -288,3 +288,50 @@ Describe 'Get-SnapshotFile by saved name' {
         Split-Path -Leaf (Get-SnapshotFile -Dir $dir -Target 'demo') | Should -Be '2026-12-15_100000-demo.json'
     }
 }
+
+Describe 'Final review fixes' {
+    It 'restore -Exclude leaves the excluded program out entirely' {
+        $snap = [pscustomobject]@{ SchemaVersion = 1; CreatedAt = '2026-12-15T10:00:00'; ComputerName = 'PC'; Monitors = @()
+            Windows = @((New-TestWindow @{ ProcessName = 'teams'; ExePath = 'C:\Teams\ms-teams.exe'; CommandLine = 'C:\Teams\ms-teams.exe'; Title = 'Teams' })) }
+        $f = Join-Path $TestDrive 'exclude.json'
+        Write-Snapshot -Snapshot $snap -Path $f
+        $out = Restore-Snapshot -Path $f -Exclude 'teams' -WhatIf 6>&1 | Out-String
+        $out | Should -Not -BeLike '*ms-teams.exe*'
+    }
+    It 'starts Edge with a window even when it was captured in background mode' {
+        $edge = 'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe'
+        $w = New-TestWindow @{ ProcessName = 'msedge'; ExePath = $edge
+            CommandLine = "`"$edge`" --no-startup-window --win-session-start /prefetch:5 --profile-directory=`"Profile 1`"" }
+        $p = Get-LaunchPlan -Windows @($w)
+        $p.Launches[0].Arguments | Should -Be '--profile-directory="Profile 1" --restore-last-session'
+    }
+    It 'reopens files that were open in a Store app' {
+        $w = New-TestWindow @{ ProcessName = 'notepad'; AppUserModelId = 'Microsoft.WindowsNotepad_8wekyb3d8bbwe!App'; Files = @('C:\My Docs\a b.txt') }
+        $p = Get-LaunchPlan -Windows @($w)
+        @($p.Launches).Count | Should -Be 1
+        $p.Launches[0].Kind | Should -Be 'File'
+        $p.Launches[0].FilePath | Should -Be 'C:\My Docs\a b.txt'
+    }
+    It 'does not treat a browser tab title as a local file' {
+        $w = New-TestWindow @{ ProcessName = 'chrome'; ExePath = 'C:\chrome.exe'; CommandLine = 'C:\chrome.exe'
+            Title = 'scripts/README.md at main - Google Chrome' }
+        @(Get-WindowFiles -Window $w -RecentMap @{ 'README.md' = 'C:\src\README.md' } -OfficeDocs @{}).Count | Should -Be 0
+    }
+    It 'gives a vanished window (such as a splash screen) back to the waiting list' {
+        $placed = @{ [int64]1 = @{ Saved = 'A' }; [int64]2 = @{ Saved = 'B' } }
+        @(Get-VanishedPlacements -Placed $placed -LiveHwnds @([int64]2)) | Should -Be @([int64]1)
+    }
+    It 'reads lists that Windows PowerShell 5.1 wrote as value/Count objects' {
+        $path = Join-Path $TestDrive 'ps51.json'
+        Set-Content -LiteralPath $path -Value '{"SchemaVersion":1,"CreatedAt":"x","Monitors":{"value":[],"Count":0},"Windows":{"value":[{"ZOrder":0,"Title":"t","Files":{"value":["C:\\a.txt"],"Count":1}}],"Count":1}}'
+        $s = Read-Snapshot -Path $path
+        @($s.Windows).Count | Should -Be 1
+        $s.Windows[0].Title | Should -Be 't'
+        @($s.Windows[0].Files) | Should -Be @('C:\a.txt')
+    }
+    It 'does not save the console that is running this script' {
+        $w = New-TestWindow @{ ProcessName = 'powershell'; Title = 'Windows PowerShell'
+            CommandLine = 'powershell.exe -File "C:\tools\pc_session_snapshot.ps1" save -RestoreAtNextLogon' }
+        Test-WindowIncluded $w @() | Should -BeFalse
+    }
+}
