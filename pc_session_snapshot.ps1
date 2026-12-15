@@ -152,6 +152,74 @@ function Show-Snapshot {
 }
 
 # ---------------------------------------------------------------------------
+# Command-line and window-title parsing
+# ---------------------------------------------------------------------------
+
+function Split-CommandLine {
+    param([string]$CommandLine)
+    $tokens = New-Object System.Collections.Generic.List[string]
+    if (-not $CommandLine) { return @() }
+    $current = New-Object System.Text.StringBuilder
+    $inQuotes = $false
+    $hasToken = $false
+    foreach ($ch in $CommandLine.ToCharArray()) {
+        if ($ch -eq '"') { $inQuotes = -not $inQuotes; $hasToken = $true; continue }
+        if (-not $inQuotes -and [char]::IsWhiteSpace($ch)) {
+            if ($hasToken) { $tokens.Add($current.ToString()); [void]$current.Clear(); $hasToken = $false }
+            continue
+        }
+        [void]$current.Append($ch); $hasToken = $true
+    }
+    if ($hasToken) { $tokens.Add($current.ToString()) }
+    $tokens.ToArray()
+}
+
+function Get-FileArgFromCommandLine {
+    param(
+        [string]$CommandLine,
+        [scriptblock]$Exists = { param($p) Test-Path -LiteralPath $p -PathType Leaf }
+    )
+    $found = $null
+    $tokens = @(Split-CommandLine $CommandLine)
+    foreach ($token in ($tokens | Select-Object -Skip 1)) {
+        if ($token -match '^[-/]') { continue }
+        if ($token -notmatch '^([A-Za-z]:\\|\\\\[^\\]+\\)') { continue }
+        $ext = [IO.Path]::GetExtension($token)
+        if (-not $ext -or $ext -in @('.exe', '.dll')) { continue }
+        if (& $Exists $token) { $found = $token }
+    }
+    $found
+}
+
+function Find-FileInTitle {
+    param([string]$Title, [hashtable]$RecentMap)
+    if (-not $Title -or -not $RecentMap) { return $null }
+    $best = $null
+    foreach ($name in $RecentMap.Keys) {
+        if ($best -and $name.Length -le $best.Length) { continue }
+        $pattern = '(?<![\w.])' + [regex]::Escape($name) + '(?![\w.])'
+        if ([regex]::IsMatch($Title, $pattern, 'IgnoreCase')) { $best = $name }
+    }
+    if ($best) { return $RecentMap[$best] }
+    $null
+}
+
+function Get-ArgumentString {
+    param([string]$CommandLine)
+    if (-not $CommandLine) { return '' }
+    $s = $CommandLine.TrimStart()
+    if ($s.StartsWith('"')) {
+        $end = $s.IndexOf('"', 1)
+        if ($end -lt 0) { return '' }
+        $rest = $s.Substring($end + 1)
+    } else {
+        $m = [regex]::Match($s, '^\S+')
+        $rest = $s.Substring($m.Length)
+    }
+    $rest.Trim()
+}
+
+# ---------------------------------------------------------------------------
 # Command-line entry point
 # ---------------------------------------------------------------------------
 

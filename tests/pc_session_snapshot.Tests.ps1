@@ -78,3 +78,50 @@ Describe 'Get-SnapshotFile' {
         { Get-SnapshotFile -Dir $dir -Target 'nope' } | Should -Throw 'Snapshot not found*'
     }
 }
+
+Describe 'Split-CommandLine' {
+    It 'keeps quoted paths with spaces together' {
+        $t = Split-CommandLine '"C:\Program Files\App\app.exe" --x "C:\My Docs\a b.txt"'
+        $t.Count | Should -Be 3
+        $t[2] | Should -Be 'C:\My Docs\a b.txt'
+    }
+}
+
+Describe 'Get-FileArgFromCommandLine' {
+    It 'returns a quoted file path with spaces' {
+        Get-FileArgFromCommandLine '"C:\Windows\notepad.exe" "C:\My Docs\a b.txt"' { $true } | Should -Be 'C:\My Docs\a b.txt'
+    }
+    It 'ignores paths that do not exist' {
+        Get-FileArgFromCommandLine '"C:\Windows\notepad.exe" "C:\My Docs\a b.txt"' { $false } | Should -BeNullOrEmpty
+    }
+    It 'ignores switches that contain paths' {
+        Get-FileArgFromCommandLine 'app.exe --config=C:\x.json' { $true } | Should -BeNullOrEmpty
+    }
+    It 'ignores program libraries' {
+        Get-FileArgFromCommandLine 'app.exe C:\tools\helper.dll' { $true } | Should -BeNullOrEmpty
+    }
+    It 'accepts network paths' {
+        Get-FileArgFromCommandLine 'app.exe \\nas\share\r.pdf' { $true } | Should -Be '\\nas\share\r.pdf'
+    }
+}
+
+Describe 'Find-FileInTitle' {
+    It 'does not match a name inside a longer word' {
+        Find-FileInTitle 'data.txt - Notepad' @{ 'a.txt' = 'C:\a.txt' } | Should -BeNullOrEmpty
+    }
+    It 'prefers the longest matching name' {
+        Find-FileInTitle 'Q4 report.xlsx - Excel' @{ 'report.xlsx' = 'C:\r.xlsx'; 'Q4 report.xlsx' = 'C:\q4.xlsx' } | Should -Be 'C:\q4.xlsx'
+    }
+    It 'ignores letter case' {
+        Find-FileInTitle 'notes.md • Untitled' @{ 'NOTES.md' = 'D:\n.md' } | Should -Be 'D:\n.md'
+    }
+}
+
+Describe 'Get-ArgumentString' {
+    It 'returns everything after the program, quoting kept' {
+        Get-ArgumentString '"C:\a b\x.exe" --profile-directory="Profile 1"' | Should -Be '--profile-directory="Profile 1"'
+    }
+    It 'returns an empty string when there are no arguments' {
+        Get-ArgumentString 'C:\x.exe' | Should -Be ''
+    }
+}
