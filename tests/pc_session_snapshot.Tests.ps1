@@ -247,3 +247,44 @@ Describe 'Resolve-TargetRect' {
         AsText (Resolve-TargetRect (NewRect 3000 0 6000 1500) @($primary)) | Should -Be '40,40,1920,1040'
     }
 }
+
+Describe 'Restore-Snapshot -WhatIf' {
+    It 'lists what it would launch and skip without launching anything' {
+        $snap = [pscustomobject]@{
+            SchemaVersion = 1; CreatedAt = '2026-12-15T10:00:00'; ComputerName = 'PC'; Monitors = @()
+            Windows = @(
+                (New-TestWindow @{ ZOrder = 0; Title = 'a - Notepad' }),
+                (New-TestWindow @{ ZOrder = 1; Title = 'b - Notepad' }),
+                (New-TestWindow @{ ZOrder = 2; Title = 'Users'; ProcessName = 'explorer'; ExePath = 'C:\Windows\explorer.exe'; FolderPath = 'C:\Users' }),
+                (New-TestWindow @{ ZOrder = 3; Title = 'Task Manager'; ProcessName = 'taskmgr'; ExePath = $null })
+            )
+        }
+        $f = Join-Path $TestDrive 'whatif.json'
+        Write-Snapshot -Snapshot $snap -Path $f
+        $out = Restore-Snapshot -Path $f -WhatIf 6>&1 | Out-String
+        ([regex]::Matches($out, 'notepad\.exe')).Count | Should -Be 1
+        $out | Should -BeLike '*explorer.exe "C:\Users"*'
+        $out | Should -BeLike '*Program path unreadable*'
+    }
+}
+
+Describe 'Show-SnapshotList' {
+    It 'lists each snapshot with its window count' {
+        $dir = Join-Path $TestDrive 'listing'
+        $snap = [pscustomobject]@{ SchemaVersion = 1; CreatedAt = '2026-12-15T10:00:00'; ComputerName = 'PC'; Monitors = @()
+            Windows = @((New-TestWindow), (New-TestWindow @{ ZOrder = 1 })) }
+        Write-Snapshot -Snapshot $snap -Path (Join-Path $dir '2026-12-15_100000-demo.json')
+        $out = Show-SnapshotList -Dir $dir 6>&1 | Out-String
+        $out | Should -BeLike '*2026-12-15_100000-demo*'
+        $out | Should -BeLike '*2026-12-15 10:00*'
+    }
+}
+
+Describe 'Get-SnapshotFile by saved name' {
+    It 'finds a snapshot by the name given when it was saved' {
+        $dir = Join-Path $TestDrive 'named'
+        New-Item -ItemType Directory -Path $dir | Out-Null
+        Set-Content -LiteralPath (Join-Path $dir '2026-12-15_100000-demo.json') -Value '{}'
+        Split-Path -Leaf (Get-SnapshotFile -Dir $dir -Target 'demo') | Should -Be '2026-12-15_100000-demo.json'
+    }
+}

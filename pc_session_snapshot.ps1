@@ -105,7 +105,23 @@ function Get-SnapshotFile {
             return (Resolve-Path -LiteralPath $candidate).ProviderPath
         }
     }
+    if (Test-Path -LiteralPath $Dir) {
+        # A name given with -Name when saving, e.g. "demo" for 2026-12-15_100000-demo.json
+        $named = Get-ChildItem -LiteralPath $Dir -Filter "*-$Target.json" -File |
+            Sort-Object LastWriteTime -Descending | Select-Object -First 1
+        if ($named) { return $named.FullName }
+    }
     throw "Snapshot not found: $Target"
+}
+
+function Format-SnapshotTime {
+    param($Value)
+    if ($Value -is [datetime]) { return $Value.ToString('yyyy-MM-dd HH:mm') }
+    $parsed = [datetime]::MinValue
+    if ([datetime]::TryParse([string]$Value, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::None, [ref]$parsed)) {
+        return $parsed.ToString('yyyy-MM-dd HH:mm')
+    }
+    [string]$Value
 }
 
 function Format-Rect {
@@ -127,12 +143,12 @@ function Show-SnapshotList {
     $rows = foreach ($f in $files) {
         try {
             $s = Read-Snapshot -Path $f.FullName
-            [pscustomobject]@{ Snapshot = $f.BaseName; Created = $s.CreatedAt; Windows = @($s.Windows).Count }
+            [pscustomobject]@{ Snapshot = $f.BaseName; Created = (Format-SnapshotTime $s.CreatedAt); Windows = @($s.Windows).Count }
         } catch {
             [pscustomobject]@{ Snapshot = $f.BaseName; Created = '(unreadable)'; Windows = '' }
         }
     }
-    $rows | Format-Table -AutoSize | Out-String | Write-Host
+    $rows | Format-Table -AutoSize | Out-String -Width 200 | Write-Host
 }
 
 function Show-Snapshot {
@@ -140,7 +156,7 @@ function Show-Snapshot {
     $snap = Read-Snapshot -Path $Path
     $state = @{ 1 = 'normal'; 2 = 'minimized'; 3 = 'maximized' }
     Write-Host "Snapshot: $Path"
-    Write-Host "Created:  $($snap.CreatedAt) on $($snap.ComputerName)"
+    Write-Host "Created:  $(Format-SnapshotTime $snap.CreatedAt) on $($snap.ComputerName)"
     Write-Host ''
     foreach ($w in @($snap.Windows) | Sort-Object ZOrder) {
         $showState = $state[[int]$w.ShowCmd]
@@ -814,6 +830,106 @@ function Resolve-TargetRect {
 }
 
 # ---------------------------------------------------------------------------
+# Restore
+# ---------------------------------------------------------------------------
+
+function Get-LiveWindowsWithFolders {
+    param([string[]]$Exclude = @())
+    $live = @(Get-LiveWindows -Exclude $Exclude)
+    $folders = Get-ExplorerFolders
+    foreach ($w in $live) {
+        $paths = $folders[[int64]$w.Hwnd]
+        if ($paths -and $paths.Count) { $w.FolderPath = $paths[0] }
+    }
+    @{ Windows = $live; Folders = @($folders.Values | ForEach-Object { $_ }) }
+}
+
+function Set-WindowFromSaved {
+    param([object]$LiveWindow, [object]$SavedWindow, [object[]]$Monitors)
+    $showCmds = @{ 1 = 4; 2 = 7; 3 = 3 }   # SW_SHOWNOACTIVATE, SW_SHOWMINNOACTIVE, SW_SHOWMAXIMIZED
+    $show = $showCmds[[int]$SavedWindow.ShowCmd]
+    if (-not $show) { $show = 4 }
+    $target = Resolve-TargetRect $SavedWindow.NormalRect $Monitors
+    $rect = New-Object PcSnap.RECT
+    $rect.Left = [int]$target.Left; $rect.Top = [int]$target.Top
+    $rect.Right = [int]$target.Right; $rect.Bottom = [int]$target.Bottom
+    [void][PcSnap.Native]::SetPlacement([IntPtr][int64]$LiveWindow.Hwnd, $show, $rect)
+}
+
+function Restore-Snapshot {
+    param([string]$Path, [int]$TimeoutSeconds = 45, [string[]]$Exclude = @(), [switch]$WhatIf)
+    $snap = Read-Snapshot -Path $Path
+    $saved = @($snap.Windows)
+
+    $runningExes = @(); $runningApps = @(); $openFolders = @()
+    if (-not $WhatIf -or (Test-IsWindows)) {
+        Assert-Windows
+        [PcSnap.Native]::SetPerMonitorDpiAware()
+        $state = Get-LiveWindowsWithFolders -Exclude $Exclude
+        $runningExes = @($state.Windows | ForEach-Object { $_.ExePath } | Where-Object { $_ })
+        $runningApps = @($state.Windows | ForEach-Object { $_.AppUserModelId } | Where-Object { $_ })
+        $openFolders = @($state.Folders)
+    }
+
+    $plan = Get-LaunchPlan -Windows $saved -RunningExePaths $runningExes -RunningAumids $runningApps -OpenFolders $openFolders
+    Write-Host "Restoring snapshot from $(Format-SnapshotTime $snap.CreatedAt) ($($saved.Count) windows)"
+    foreach ($l in $plan.Launches) { Write-Host "  launch: $($l.Description)" }
+    foreach ($s in $plan.Skipped) { Write-Host "  skip:   $($s.Window.Title) - $($s.Reason)" }
+    if (-not @($plan.Launches).Count) { Write-Host '  (everything is already running)' }
+    if ($WhatIf) {
+        Write-Host 'WhatIf: nothing was launched or moved.'
+        return
+    }
+
+    foreach ($l in $plan.Launches) {
+        try {
+            if ($l.Arguments) { Start-Process -FilePath $l.FilePath -ArgumentList $l.Arguments }
+            else { Start-Process -FilePath $l.FilePath }
+        } catch {
+            Write-Warning "Could not start $($l.Description): $($_.Exception.Message)"
+        }
+        Start-Sleep -Milliseconds 300
+    }
+
+    $monitors = @(foreach ($m in [PcSnap.Native]::GetMonitors()) {
+        [pscustomobject]@{ Primary = $m.Primary; Bounds = (ConvertTo-RectObject $m.Bounds); WorkArea = (ConvertTo-RectObject $m.WorkArea) }
+    })
+    $skippedSet = @($plan.Skipped | ForEach-Object { $_.Window })
+    $pending = New-Object System.Collections.Generic.List[object]
+    foreach ($w in $saved) { if ($skippedSet -notcontains $w) { $pending.Add($w) } }
+
+    $placed = @{}      # hwnd -> @{ Saved; Live; At; Reapplied }
+    $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
+    while ($true) {
+        $live = @((Get-LiveWindowsWithFolders -Exclude $Exclude).Windows)
+        $free = @($live | Where-Object { -not $placed.ContainsKey([int64]$_.Hwnd) })
+        foreach ($m in @(Select-WindowMatches -Saved $pending.ToArray() -Live $free)) {
+            Set-WindowFromSaved -LiveWindow $m.Live -SavedWindow $m.Saved -Monitors $monitors
+            $placed[[int64]$m.Live.Hwnd] = @{ Saved = $m.Saved; Live = $m.Live; At = Get-Date; Reapplied = $false }
+            [void]$pending.Remove($m.Saved)
+        }
+        # Apps often resize themselves while starting up; put them back once more.
+        foreach ($p in @($placed.Values)) {
+            if (-not $p.Reapplied -and ((Get-Date) - $p.At).TotalSeconds -ge 2) {
+                Set-WindowFromSaved -LiveWindow $p.Live -SavedWindow $p.Saved -Monitors $monitors
+                $p.Reapplied = $true
+            }
+        }
+        $allReapplied = -not @($placed.Values | Where-Object { -not $_.Reapplied }).Count
+        if (($pending.Count -eq 0 -and $allReapplied) -or (Get-Date) -gt $deadline) { break }
+        Start-Sleep -Seconds 1
+    }
+
+    # Stacking order: raise from the bottom up so the saved top window ends up on top.
+    foreach ($p in @($placed.Values | Sort-Object { [int]$_.Saved.ZOrder } -Descending)) {
+        if ([int]$p.Saved.ShowCmd -ne 2) { [PcSnap.Native]::BringToTop([IntPtr][int64]$p.Live.Hwnd) }
+    }
+
+    Write-Host "Restored $($placed.Count) of $($saved.Count) windows."
+    foreach ($w in $pending) { Write-Host "  not found: $($w.ProcessName) - $($w.Title)" }
+}
+
+# ---------------------------------------------------------------------------
 # Command-line entry point
 # ---------------------------------------------------------------------------
 
@@ -827,6 +943,10 @@ function Invoke-Main {
         'save' {
             [void](Save-Snapshot -Dir $dir -Name $Params['Name'] -RestoreAtNextLogon:([bool]$Params['RestoreAtNextLogon']) -Exclude @($Params['Exclude']))
         }
+        'restore' {
+            $file = Get-SnapshotFile -Dir $dir -Target $Params['Target']
+            Restore-Snapshot -Path $file -TimeoutSeconds $Params['TimeoutSeconds'] -Exclude @($Params['Exclude']) -WhatIf:([bool]$Params['WhatIf'])
+        }
         default {
             Get-Help $script:ScriptPath
         }
@@ -835,7 +955,11 @@ function Invoke-Main {
 
 if ($MyInvocation.InvocationName -ne '.') {
     try {
-        Invoke-Main -Params $PSBoundParameters
+        Invoke-Main -Params @{
+            Command = $Command; Target = $Target; Name = $Name; SnapshotDir = $SnapshotDir
+            RestoreAtNextLogon = $RestoreAtNextLogon; TimeoutSeconds = $TimeoutSeconds
+            Exclude = $Exclude; WhatIf = $WhatIf
+        }
     } catch {
         Write-Host "Error: $($_.Exception.Message)" -ForegroundColor Red
         exit 1
