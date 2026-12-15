@@ -220,6 +220,468 @@ function Get-ArgumentString {
 }
 
 # ---------------------------------------------------------------------------
+# Win32 interop (C# 5 so it compiles in Windows PowerShell 5.1 too)
+# ---------------------------------------------------------------------------
+
+if (-not ('PcSnap.Native' -as [type])) {
+    Add-Type -TypeDefinition @'
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+using System.Text;
+
+namespace PcSnap {
+    [StructLayout(LayoutKind.Sequential)]
+    public struct RECT { public int Left; public int Top; public int Right; public int Bottom; }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct POINT { public int X; public int Y; }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct WINDOWPLACEMENT {
+        public int length; public int flags; public int showCmd;
+        public POINT ptMinPosition; public POINT ptMaxPosition; public RECT rcNormalPosition;
+    }
+
+    public class MonitorInfo { public RECT Bounds; public RECT WorkArea; public bool Primary; }
+
+    [StructLayout(LayoutKind.Sequential, Pack = 4)]
+    public struct PROPERTYKEY { public Guid fmtid; public uint pid; }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct PROPVARIANT {
+        public ushort vt; public ushort r1; public ushort r2; public ushort r3;
+        public IntPtr p; public IntPtr p2;
+    }
+
+    [ComImport, Guid("886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    public interface IPropertyStore {
+        [PreserveSig] int GetCount(out uint count);
+        [PreserveSig] int GetAt(uint index, out PROPERTYKEY key);
+        [PreserveSig] int GetValue(ref PROPERTYKEY key, out PROPVARIANT value);
+        [PreserveSig] int SetValue(ref PROPERTYKEY key, ref PROPVARIANT value);
+        [PreserveSig] int Commit();
+    }
+
+    public static class Native {
+        delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+        delegate bool MonitorEnumProc(IntPtr hMonitor, IntPtr hdc, IntPtr rect, IntPtr data);
+
+        [StructLayout(LayoutKind.Sequential)]
+        struct MONITORINFO { public int cbSize; public RECT rcMonitor; public RECT rcWork; public uint dwFlags; }
+
+        [DllImport("user32.dll")] static extern bool EnumWindows(EnumWindowsProc cb, IntPtr lParam);
+        [DllImport("user32.dll")] static extern bool EnumChildWindows(IntPtr parent, EnumWindowsProc cb, IntPtr lParam);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowText(IntPtr h, StringBuilder sb, int max);
+        [DllImport("user32.dll")] static extern int GetWindowTextLength(IntPtr h);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassName(IntPtr h, StringBuilder sb, int max);
+        [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+        [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
+        [DllImport("user32.dll")] static extern IntPtr GetWindow(IntPtr h, uint cmd);
+        [DllImport("user32.dll", EntryPoint = "GetWindowLongW")] static extern int GetWindowLong(IntPtr h, int index);
+        [DllImport("user32.dll")] static extern bool GetWindowPlacement(IntPtr h, ref WINDOWPLACEMENT wp);
+        [DllImport("user32.dll")] static extern bool SetWindowPlacement(IntPtr h, ref WINDOWPLACEMENT wp);
+        [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int cx, int cy, uint flags);
+        [DllImport("user32.dll")] static extern bool EnumDisplayMonitors(IntPtr hdc, IntPtr clip, MonitorEnumProc cb, IntPtr data);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern bool GetMonitorInfo(IntPtr hMonitor, ref MONITORINFO mi);
+        [DllImport("user32.dll")] static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
+        [DllImport("dwmapi.dll")] static extern int DwmGetWindowAttribute(IntPtr h, int attr, out int value, int size);
+        [DllImport("kernel32.dll")] static extern IntPtr OpenProcess(uint access, bool inherit, uint pid);
+        [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern bool QueryFullProcessImageName(IntPtr h, int flags, StringBuilder sb, ref int size);
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern int GetApplicationUserModelId(IntPtr h, ref int length, StringBuilder sb);
+        [DllImport("shell32.dll")] static extern int SHGetPropertyStoreForWindow(IntPtr h, ref Guid iid, [MarshalAs(UnmanagedType.Interface)] out IPropertyStore store);
+        [DllImport("ole32.dll")] static extern int PropVariantClear(ref PROPVARIANT pv);
+        [DllImport("ole32.dll", CharSet = CharSet.Unicode)] static extern int CLSIDFromProgID(string progId, out Guid clsid);
+        [DllImport("oleaut32.dll")] static extern int GetActiveObject(ref Guid clsid, IntPtr reserved, [MarshalAs(UnmanagedType.IUnknown)] out object obj);
+
+        const uint GW_OWNER = 4;
+        const int GWL_EXSTYLE = -20;
+        const int WS_EX_TOOLWINDOW = 0x80;
+        const int DWMWA_CLOAKED = 14;
+        const uint PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
+        const uint SWP_NOSIZE = 0x1, SWP_NOMOVE = 0x2, SWP_NOACTIVATE = 0x10;
+
+        public static List<IntPtr> GetTopLevelWindows() {
+            List<IntPtr> list = new List<IntPtr>();
+            EnumWindows(delegate (IntPtr h, IntPtr l) { list.Add(h); return true; }, IntPtr.Zero);
+            return list;
+        }
+
+        public static string GetTitle(IntPtr h) {
+            int len = GetWindowTextLength(h);
+            if (len <= 0) return "";
+            StringBuilder sb = new StringBuilder(len + 1);
+            GetWindowText(h, sb, sb.Capacity);
+            return sb.ToString();
+        }
+
+        public static string GetClass(IntPtr h) {
+            StringBuilder sb = new StringBuilder(256);
+            GetClassName(h, sb, sb.Capacity);
+            return sb.ToString();
+        }
+
+        public static int GetPid(IntPtr h) { uint pid; GetWindowThreadProcessId(h, out pid); return (int)pid; }
+        public static bool IsVisible(IntPtr h) { return IsWindowVisible(h); }
+        public static IntPtr GetOwner(IntPtr h) { return GetWindow(h, GW_OWNER); }
+        public static bool IsToolWindow(IntPtr h) { return (GetWindowLong(h, GWL_EXSTYLE) & WS_EX_TOOLWINDOW) != 0; }
+
+        public static bool IsCloaked(IntPtr h) {
+            int cloaked = 0;
+            try { if (DwmGetWindowAttribute(h, DWMWA_CLOAKED, out cloaked, 4) != 0) return false; }
+            catch (DllNotFoundException) { return false; }
+            return cloaked != 0;
+        }
+
+        public static WINDOWPLACEMENT GetPlacement(IntPtr h) {
+            WINDOWPLACEMENT wp = new WINDOWPLACEMENT();
+            wp.length = Marshal.SizeOf(typeof(WINDOWPLACEMENT));
+            GetWindowPlacement(h, ref wp);
+            return wp;
+        }
+
+        public static bool SetPlacement(IntPtr h, int showCmd, RECT normal) {
+            WINDOWPLACEMENT wp = GetPlacement(h);
+            wp.flags = 0;
+            wp.showCmd = showCmd;
+            wp.rcNormalPosition = normal;
+            return SetWindowPlacement(h, ref wp);
+        }
+
+        public static void BringToTop(IntPtr h) {
+            SetWindowPos(h, IntPtr.Zero, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        }
+
+        public static string GetProcessPath(int pid) {
+            IntPtr hp = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, (uint)pid);
+            if (hp == IntPtr.Zero) return null;
+            try {
+                StringBuilder sb = new StringBuilder(1024);
+                int size = sb.Capacity;
+                return QueryFullProcessImageName(hp, 0, sb, ref size) ? sb.ToString() : null;
+            } finally { CloseHandle(hp); }
+        }
+
+        public static string GetAppUserModelId(int pid) {
+            IntPtr hp = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, (uint)pid);
+            if (hp == IntPtr.Zero) return null;
+            try {
+                int len = 1024;
+                StringBuilder sb = new StringBuilder(len);
+                if (GetApplicationUserModelId(hp, ref len, sb) != 0) return null;
+                string id = sb.ToString();
+                return id.Length > 0 ? id : null;
+            } catch (EntryPointNotFoundException) { return null; }
+            finally { CloseHandle(hp); }
+        }
+
+        // The AppUserModelID a window advertises to the shell (used for Store app frames).
+        public static string GetWindowAppId(IntPtr h) {
+            Guid iid = new Guid("886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99");
+            IPropertyStore store;
+            if (SHGetPropertyStoreForWindow(h, ref iid, out store) != 0 || store == null) return null;
+            try {
+                PROPERTYKEY key = new PROPERTYKEY();
+                key.fmtid = new Guid("9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3");
+                key.pid = 5;
+                PROPVARIANT pv;
+                if (store.GetValue(ref key, out pv) != 0) return null;
+                try {
+                    if (pv.vt != 31 || pv.p == IntPtr.Zero) return null; // VT_LPWSTR
+                    string id = Marshal.PtrToStringUni(pv.p);
+                    return string.IsNullOrEmpty(id) ? null : id;
+                } finally { PropVariantClear(ref pv); }
+            } finally { Marshal.ReleaseComObject(store); }
+        }
+
+        // For an ApplicationFrameHost window: the process id of the Store app it hosts.
+        public static int GetHostedAppPid(IntPtr frame) {
+            int framePid = GetPid(frame);
+            int found = 0;
+            EnumChildWindows(frame, delegate (IntPtr c, IntPtr l) {
+                if (GetClass(c) == "Windows.UI.Core.CoreWindow") {
+                    int pid = GetPid(c);
+                    if (pid != framePid) { found = pid; return false; }
+                }
+                return true;
+            }, IntPtr.Zero);
+            return found;
+        }
+
+        public static List<MonitorInfo> GetMonitors() {
+            List<MonitorInfo> list = new List<MonitorInfo>();
+            EnumDisplayMonitors(IntPtr.Zero, IntPtr.Zero, delegate (IntPtr hm, IntPtr hdc, IntPtr r, IntPtr d) {
+                MONITORINFO mi = new MONITORINFO();
+                mi.cbSize = Marshal.SizeOf(typeof(MONITORINFO));
+                if (GetMonitorInfo(hm, ref mi)) {
+                    MonitorInfo m = new MonitorInfo();
+                    m.Bounds = mi.rcMonitor; m.WorkArea = mi.rcWork; m.Primary = (mi.dwFlags & 1) != 0;
+                    list.Add(m);
+                }
+                return true;
+            }, IntPtr.Zero);
+            return list;
+        }
+
+        public static void SetPerMonitorDpiAware() {
+            try { SetThreadDpiAwarenessContext(new IntPtr(-4)); } catch (EntryPointNotFoundException) { }
+        }
+
+        public static object GetActiveComObject(string progId) {
+            Guid clsid;
+            if (CLSIDFromProgID(progId, out clsid) != 0) return null;
+            object obj;
+            if (GetActiveObject(ref clsid, IntPtr.Zero, out obj) != 0) return null;
+            return obj;
+        }
+    }
+}
+'@
+}
+
+# ---------------------------------------------------------------------------
+# Capture
+# ---------------------------------------------------------------------------
+
+$script:ExcludedClasses = @('Progman', 'WorkerW', 'Shell_TrayWnd', 'Shell_SecondaryTrayWnd')
+$script:ExcludedProcesses = @('ShellExperienceHost', 'StartMenuExperienceHost', 'SearchHost', 'SearchApp',
+    'TextInputHost', 'LockApp')
+$script:OfficeApps = @{ winword = 'Word.Application'; excel = 'Excel.Application'; powerpnt = 'PowerPoint.Application' }
+
+function Test-IsWindows { [Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT }
+
+function Assert-Windows {
+    if (-not (Test-IsWindows)) { throw 'This command needs Windows.' }
+}
+
+function Get-NormalizedProcessName {
+    param([string]$Name)
+    if (-not $Name) { return '' }
+    ($Name -replace '\.exe$', '').ToLowerInvariant()
+}
+
+function Test-WindowIncluded {
+    param([object]$Window, [string[]]$Exclude)
+    if (-not $Window.Title) { return $false }
+    if ($script:ExcludedClasses -contains $Window.ClassName) { return $false }
+    $proc = Get-NormalizedProcessName $Window.ProcessName
+    foreach ($x in @($script:ExcludedProcesses) + @($Exclude)) {
+        if ($x -and $proc -eq (Get-NormalizedProcessName $x)) { return $false }
+    }
+    if ($proc -eq 'applicationframehost' -and -not $Window.AppUserModelId) { return $false }
+    $true
+}
+
+function ConvertTo-RectObject {
+    param($Rect)
+    [pscustomobject]@{ Left = $Rect.Left; Top = $Rect.Top; Right = $Rect.Right; Bottom = $Rect.Bottom }
+}
+
+function Get-LiveWindows {
+    param([string[]]$Exclude = @())
+    $procInfo = @{}
+    foreach ($p in @(Get-CimInstance Win32_Process -Property ProcessId, Name, ExecutablePath, CommandLine -ErrorAction SilentlyContinue)) {
+        $procInfo[[int]$p.ProcessId] = $p
+    }
+    $result = New-Object System.Collections.Generic.List[object]
+    $z = 0
+    foreach ($h in [PcSnap.Native]::GetTopLevelWindows()) {
+        if (-not [PcSnap.Native]::IsVisible($h)) { continue }
+        if ([PcSnap.Native]::IsCloaked($h)) { continue }
+        if ([PcSnap.Native]::IsToolWindow($h)) { continue }
+        if ([PcSnap.Native]::GetOwner($h) -ne [IntPtr]::Zero) { continue }
+
+        $procId = [PcSnap.Native]::GetPid($h)
+        $info = $procInfo[$procId]
+        $procName = if ($info) { Get-NormalizedProcessName $info.Name } else { '' }
+        $exePath = if ($info -and $info.ExecutablePath) { $info.ExecutablePath } else { [PcSnap.Native]::GetProcessPath($procId) }
+        $cmdLine = if ($info) { $info.CommandLine } else { $null }
+        if (-not $procName -and $exePath) { $procName = Get-NormalizedProcessName ([IO.Path]::GetFileName($exePath)) }
+
+        $aumid = $null
+        if ($procName -eq 'applicationframehost') {
+            $aumid = [PcSnap.Native]::GetWindowAppId($h)
+            $hosted = [PcSnap.Native]::GetHostedAppPid($h)
+            if (-not $aumid -and $hosted) { $aumid = [PcSnap.Native]::GetAppUserModelId($hosted) }
+            $exePath = $null; $cmdLine = $null
+            if ($hosted) { $exePath = [PcSnap.Native]::GetProcessPath($hosted) }
+        } else {
+            $aumid = [PcSnap.Native]::GetAppUserModelId($procId)
+        }
+
+        $wp = [PcSnap.Native]::GetPlacement($h)
+        $window = [pscustomobject]@{
+            ZOrder         = $z
+            Hwnd           = $h.ToInt64()
+            Title          = [PcSnap.Native]::GetTitle($h)
+            ClassName      = [PcSnap.Native]::GetClass($h)
+            ProcessId      = $procId
+            ProcessName    = $procName
+            ExePath        = $exePath
+            CommandLine    = $cmdLine
+            AppUserModelId = $aumid
+            FolderPath     = $null
+            Files          = @()
+            ShowCmd        = [int]$wp.showCmd
+            NormalRect     = ConvertTo-RectObject $wp.rcNormalPosition
+        }
+        if (-not (Test-WindowIncluded $window $Exclude)) { continue }
+        $result.Add($window)
+        $z++
+    }
+    $result.ToArray()
+}
+
+function Get-ExplorerFolders {
+    $map = @{}
+    try { $shell = New-Object -ComObject Shell.Application } catch { return $map }
+    foreach ($w in @($shell.Windows())) {
+        try {
+            if ($w.FullName -notmatch '(?i)\\explorer\.exe$') { continue }
+            $path = $w.Document.Folder.Self.Path
+            if (-not $path) { continue }
+            $key = [int64]$w.HWND
+            if (-not $map.ContainsKey($key)) { $map[$key] = New-Object System.Collections.Generic.List[string] }
+            $map[$key].Add($path)
+        } catch { }
+    }
+    $map
+}
+
+function Get-OfficeDocuments {
+    $result = @{}
+    foreach ($exe in $script:OfficeApps.Keys) {
+        if (-not (Get-Process -Name $exe -ErrorAction SilentlyContinue)) { continue }
+        try {
+            $app = [PcSnap.Native]::GetActiveComObject($script:OfficeApps[$exe])
+            if (-not $app) { continue }
+            $docs = switch ($exe) {
+                'winword' { $app.Documents }
+                'excel' { $app.Workbooks }
+                'powerpnt' { $app.Presentations }
+            }
+            $paths = @(foreach ($d in $docs) {
+                $full = $d.FullName
+                if ($full -match '^([A-Za-z]:\\|\\\\|https?://)') { $full }
+            })
+            if ($paths.Count) { $result[$exe] = $paths }
+        } catch { }
+    }
+    $result
+}
+
+function Get-RecentFileMap {
+    $map = @{}
+    $recent = [Environment]::GetFolderPath('Recent')
+    if (-not $recent -or -not (Test-Path -LiteralPath $recent)) { return $map }
+    try { $wsh = New-Object -ComObject WScript.Shell } catch { return $map }
+    $links = Get-ChildItem -LiteralPath $recent -Filter '*.lnk' -File -ErrorAction SilentlyContinue |
+        Sort-Object LastWriteTime | Select-Object -Last 300
+    # Oldest first, so the most recent file with a given name wins.
+    foreach ($lnk in @($links)) {
+        try {
+            $target = $wsh.CreateShortcut($lnk.FullName).TargetPath
+            if ($target -and (Test-Path -LiteralPath $target -PathType Leaf)) {
+                $map[[IO.Path]::GetFileName($target)] = $target
+            }
+        } catch { }
+    }
+    $map
+}
+
+function Get-WindowFiles {
+    param([object]$Window, [hashtable]$RecentMap, [hashtable]$OfficeDocs)
+    $proc = Get-NormalizedProcessName $Window.ProcessName
+    if ($OfficeDocs.ContainsKey($proc)) {
+        $docMap = @{}
+        foreach ($d in $OfficeDocs[$proc]) { $docMap[[IO.Path]::GetFileName($d)] = $d }
+        $f = Find-FileInTitle $Window.Title $docMap
+        if ($f) { return @($f) }
+        return @()
+    }
+    $f = Find-FileInTitle $Window.Title $RecentMap
+    if (-not $f) { $f = Get-FileArgFromCommandLine $Window.CommandLine }
+    if ($f) { return @($f) }
+    @()
+}
+
+function Get-RunOnceCommand {
+    param([string]$SnapshotPath)
+    'powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "{0}" restore "{1}"' -f $script:ScriptPath, $SnapshotPath
+}
+
+function Save-Snapshot {
+    param([string]$Dir, [string]$Name, [switch]$RestoreAtNextLogon, [string[]]$Exclude = @())
+    Assert-Windows
+    [PcSnap.Native]::SetPerMonitorDpiAware()
+
+    $live = @(Get-LiveWindows -Exclude $Exclude)
+    $folders = Get-ExplorerFolders
+    $office = Get-OfficeDocuments
+    $recent = Get-RecentFileMap
+
+    $windows = New-Object System.Collections.Generic.List[object]
+    foreach ($w in $live) {
+        $paths = $folders[[int64]$w.Hwnd]
+        if ($paths -and $paths.Count) {
+            $w.FolderPath = $paths[0]
+            $windows.Add($w)
+            # Extra File Explorer tabs come back as their own windows at the same spot.
+            foreach ($extra in @($paths | Select-Object -Skip 1)) {
+                $copy = $w.PSObject.Copy()
+                $copy.FolderPath = $extra
+                $windows.Add($copy)
+            }
+            continue
+        }
+        $w.Files = @(Get-WindowFiles -Window $w -RecentMap $recent -OfficeDocs $office)
+        $windows.Add($w)
+    }
+
+    # Office documents not matched to any window title still get reopened.
+    foreach ($exe in $office.Keys) {
+        $owner = $windows | Where-Object { (Get-NormalizedProcessName $_.ProcessName) -eq $exe } | Select-Object -First 1
+        if (-not $owner) { continue }
+        $claimed = @($windows | ForEach-Object { $_.Files })
+        $missing = @($office[$exe] | Where-Object { $claimed -notcontains $_ })
+        if ($missing.Count) { $owner.Files = @($owner.Files) + $missing }
+    }
+
+    $saved = foreach ($w in $windows) { $w | Select-Object * -ExcludeProperty Hwnd }
+    $snapshot = [pscustomobject]@{
+        SchemaVersion = $script:SchemaVersion
+        CreatedAt     = (Get-Date).ToString('s')
+        ComputerName  = $env:COMPUTERNAME
+        Monitors      = @(foreach ($m in [PcSnap.Native]::GetMonitors()) {
+            [pscustomobject]@{ Primary = $m.Primary; Bounds = (ConvertTo-RectObject $m.Bounds); WorkArea = (ConvertTo-RectObject $m.WorkArea) }
+        })
+        Windows       = @($saved)
+    }
+
+    if (-not $Dir) { $Dir = Get-DefaultSnapshotDir }
+    $path = Join-Path $Dir (New-SnapshotFileName (Get-Date) $Name)
+    Write-Snapshot -Snapshot $snapshot -Path $path
+
+    $folderCount = @($windows | Where-Object { $_.FolderPath }).Count
+    $fileCount = @($windows | ForEach-Object { $_.Files } | Where-Object { $_ }).Count
+    Write-Host "Saved $($windows.Count) windows ($folderCount folders, $fileCount files) to $path"
+
+    if ($RestoreAtNextLogon) {
+        $cmd = Get-RunOnceCommand -SnapshotPath $path
+        if ($cmd.Length -gt 260) {
+            Write-Warning 'The restore command is longer than Windows allows for a one-time startup entry; move the script or snapshot folder to a shorter path.'
+        } else {
+            $key = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\RunOnce'
+            if (-not (Test-Path $key)) { New-Item -Path $key -Force | Out-Null }
+            Set-ItemProperty -Path $key -Name 'PCSessionSnapshotRestore' -Value $cmd
+            Write-Host 'This snapshot will be restored automatically the next time you sign in.'
+        }
+    }
+    $path
+}
+
+# ---------------------------------------------------------------------------
 # Command-line entry point
 # ---------------------------------------------------------------------------
 
@@ -230,6 +692,9 @@ function Invoke-Main {
     switch ($Params['Command']) {
         'list' { Show-SnapshotList -Dir $dir }
         'show' { Show-Snapshot -Path (Get-SnapshotFile -Dir $dir -Target $Params['Target']) }
+        'save' {
+            [void](Save-Snapshot -Dir $dir -Name $Params['Name'] -RestoreAtNextLogon:([bool]$Params['RestoreAtNextLogon']) -Exclude @($Params['Exclude']))
+        }
         default {
             Get-Help $script:ScriptPath
         }

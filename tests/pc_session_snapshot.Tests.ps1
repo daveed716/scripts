@@ -125,3 +125,34 @@ Describe 'Get-ArgumentString' {
         Get-ArgumentString 'C:\x.exe' | Should -Be ''
     }
 }
+
+Describe 'PcSnap.Native interop' {
+    It 'compiles on any OS' {
+        ('PcSnap.Native' -as [type]) | Should -Not -BeNullOrEmpty
+    }
+}
+
+Describe 'Test-WindowIncluded' {
+    It 'keeps an ordinary app window' {
+        Test-WindowIncluded (New-TestWindow) @() | Should -BeTrue
+    }
+    It 'drops the taskbar' {
+        Test-WindowIncluded (New-TestWindow @{ ClassName = 'Shell_TrayWnd' }) @() | Should -BeFalse
+    }
+    It 'drops Windows shell hosts such as search' {
+        Test-WindowIncluded (New-TestWindow @{ ProcessName = 'SearchHost' }) @() | Should -BeFalse
+    }
+    It 'keeps a Store app frame whose app is known' {
+        $w = New-TestWindow @{ ProcessName = 'ApplicationFrameHost'; AppUserModelId = 'Microsoft.WindowsCalculator_8wekyb3d8bbwe!App' }
+        Test-WindowIncluded $w @() | Should -BeTrue
+    }
+    It 'drops a Store app frame whose app is unknown' {
+        Test-WindowIncluded (New-TestWindow @{ ProcessName = 'ApplicationFrameHost' }) @() | Should -BeFalse
+    }
+    It 'drops programs the user excluded, ignoring case and .exe' {
+        Test-WindowIncluded (New-TestWindow @{ ProcessName = 'Teams' }) @('teams.exe') | Should -BeFalse
+    }
+    It 'drops windows without a title' {
+        Test-WindowIncluded (New-TestWindow @{ Title = '' }) @() | Should -BeFalse
+    }
+}
