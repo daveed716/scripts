@@ -682,6 +682,138 @@ function Save-Snapshot {
 }
 
 # ---------------------------------------------------------------------------
+# Restore planning, matching and geometry
+# ---------------------------------------------------------------------------
+
+$script:ChromiumBrowsers = @('chrome', 'msedge', 'brave', 'vivaldi')
+$script:UnreadableReason = 'Program path unreadable (elevated or protected process)'
+
+function Get-WindowMatchKey {
+    param([object]$Window)
+    if ($Window.AppUserModelId) { return 'aumid:' + $Window.AppUserModelId.ToLowerInvariant() }
+    if ($Window.FolderPath) { return 'folder:' + $Window.FolderPath.ToLowerInvariant() }
+    if ($Window.ExePath) { return 'exe:' + $Window.ExePath.ToLowerInvariant() }
+    $null
+}
+
+function New-LaunchItem {
+    param([string]$Kind, [string]$FilePath, [string]$Arguments, [string]$Key)
+    [pscustomobject]@{
+        Kind        = $Kind
+        FilePath    = $FilePath
+        Arguments   = $Arguments
+        Key         = $Key
+        Description = ("$FilePath $Arguments").Trim()
+    }
+}
+
+function Get-LaunchPlan {
+    param(
+        [object[]]$Windows,
+        [string[]]$RunningExePaths = @(),
+        [string[]]$RunningAumids = @(),
+        [string[]]$OpenFolders = @()
+    )
+    $lower = { param($list) @($list | Where-Object { $_ } | ForEach-Object { $_.ToLowerInvariant() }) }
+    $runningExes = & $lower $RunningExePaths
+    $runningApps = & $lower $RunningAumids
+    $openFolders = & $lower $OpenFolders
+
+    $seen = @{}
+    $launches = New-Object System.Collections.Generic.List[object]
+    $skipped = New-Object System.Collections.Generic.List[object]
+
+    foreach ($w in @($Windows | Sort-Object ZOrder -Descending)) {
+        if ($w.FolderPath) {
+            $key = 'folder:' + $w.FolderPath.ToLowerInvariant()
+            if ($seen.ContainsKey($key) -or $openFolders -contains $w.FolderPath.ToLowerInvariant()) { continue }
+            $seen[$key] = $true
+            $launches.Add((New-LaunchItem 'Folder' 'explorer.exe' ('"{0}"' -f $w.FolderPath) $key))
+            continue
+        }
+        if ($w.AppUserModelId) {
+            $key = 'aumid:' + $w.AppUserModelId.ToLowerInvariant()
+            if ($seen.ContainsKey($key) -or $runningApps -contains $w.AppUserModelId.ToLowerInvariant()) { continue }
+            $seen[$key] = $true
+            $launches.Add((New-LaunchItem 'App' 'explorer.exe' ('shell:AppsFolder\' + $w.AppUserModelId) $key))
+            continue
+        }
+        if (-not $w.ExePath) {
+            $skipped.Add([pscustomobject]@{ Window = $w; Reason = $script:UnreadableReason })
+            continue
+        }
+        $files = @($w.Files | Where-Object { $_ })
+        if ($files.Count) {
+            foreach ($f in $files) {
+                $key = 'file:' + $w.ExePath.ToLowerInvariant() + '|' + $f.ToLowerInvariant()
+                if ($seen.ContainsKey($key)) { continue }
+                $seen[$key] = $true
+                $launches.Add((New-LaunchItem 'File' $w.ExePath ('"{0}"' -f $f) $key))
+            }
+            continue
+        }
+        $key = 'exe:' + $w.ExePath.ToLowerInvariant()
+        if ($seen.ContainsKey($key) -or $runningExes -contains $w.ExePath.ToLowerInvariant()) { continue }
+        $seen[$key] = $true
+        $arguments = Get-ArgumentString $w.CommandLine
+        if ($script:ChromiumBrowsers -contains (Get-NormalizedProcessName $w.ProcessName) -and
+            $arguments -notmatch '--restore-last-session') {
+            $arguments = ($arguments + ' --restore-last-session').Trim()
+        }
+        $launches.Add((New-LaunchItem 'Exe' $w.ExePath $arguments $key))
+    }
+    @{ Launches = $launches.ToArray(); Skipped = $skipped.ToArray() }
+}
+
+function Select-WindowMatches {
+    param([object[]]$Saved, [object[]]$Live)
+    $candidates = New-Object System.Collections.Generic.List[object]
+    for ($s = 0; $s -lt @($Saved).Count; $s++) {
+        $sw = $Saved[$s]
+        $sKey = Get-WindowMatchKey $sw
+        if (-not $sKey) { continue }
+        for ($l = 0; $l -lt @($Live).Count; $l++) {
+            $lw = $Live[$l]
+            if ((Get-WindowMatchKey $lw) -ne $sKey) { continue }
+            $score = 1
+            if ($sw.Title -and $lw.Title) {
+                if ($sw.Title -eq $lw.Title) { $score = 3 }
+                elseif ($sw.Title.Contains($lw.Title) -or $lw.Title.Contains($sw.Title)) { $score = 2 }
+            }
+            $candidates.Add([pscustomobject]@{ S = $s; L = $l; Score = $score; Z = [int]$sw.ZOrder })
+        }
+    }
+    $usedS = @{}; $usedL = @{}
+    $pairs = New-Object System.Collections.Generic.List[object]
+    foreach ($c in ($candidates | Sort-Object @{ Expression = 'Score'; Descending = $true }, @{ Expression = 'Z'; Descending = $false })) {
+        if ($usedS.ContainsKey($c.S) -or $usedL.ContainsKey($c.L)) { continue }
+        $usedS[$c.S] = $true; $usedL[$c.L] = $true
+        $pairs.Add([pscustomobject]@{ Saved = $Saved[$c.S]; Live = $Live[$c.L] })
+    }
+    $pairs.ToArray()
+}
+
+function Resolve-TargetRect {
+    param([object]$Rect, [object[]]$Monitors)
+    $monitorList = @($Monitors | Where-Object { $_ })
+    if (-not $monitorList.Count) { return $Rect }
+    $cx = ($Rect.Left + $Rect.Right) / 2
+    $cy = ($Rect.Top + $Rect.Bottom) / 2
+    foreach ($m in $monitorList) {
+        $b = $m.Bounds
+        if ($cx -ge $b.Left -and $cx -lt $b.Right -and $cy -ge $b.Top -and $cy -lt $b.Bottom) { return $Rect }
+    }
+    $primary = $monitorList | Where-Object { $_.Primary } | Select-Object -First 1
+    if (-not $primary) { $primary = $monitorList[0] }
+    $wa = $primary.WorkArea
+    $width = [Math]::Min($Rect.Right - $Rect.Left, ($wa.Right - $wa.Left) - 40)
+    $height = [Math]::Min($Rect.Bottom - $Rect.Top, ($wa.Bottom - $wa.Top) - 40)
+    $left = $wa.Left + 40
+    $top = $wa.Top + 40
+    [pscustomobject]@{ Left = $left; Top = $top; Right = $left + $width; Bottom = $top + $height }
+}
+
+# ---------------------------------------------------------------------------
 # Command-line entry point
 # ---------------------------------------------------------------------------
 

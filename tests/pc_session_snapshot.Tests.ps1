@@ -156,3 +156,94 @@ Describe 'Test-WindowIncluded' {
         Test-WindowIncluded (New-TestWindow @{ Title = '' }) @() | Should -BeFalse
     }
 }
+
+Describe 'Get-LaunchPlan' {
+    BeforeAll {
+        $chrome = 'C:\Program Files\Google\Chrome\Application\chrome.exe'
+        function Plan($windows, $exes = @(), $aumids = @(), $folders = @()) {
+            Get-LaunchPlan -Windows $windows -RunningExePaths $exes -RunningAumids $aumids -OpenFolders $folders
+        }
+    }
+    It 'launches a browser with three windows once, asking it to restore its tabs' {
+        $ws = 1..3 | ForEach-Object { New-TestWindow @{ ZOrder = $_; ProcessName = 'chrome'; ExePath = $chrome; CommandLine = "`"$chrome`"" } }
+        $p = Plan $ws
+        @($p.Launches).Count | Should -Be 1
+        ([regex]::Matches($p.Launches[0].Arguments, '--restore-last-session')).Count | Should -Be 1
+    }
+    It 'does not relaunch an app that is already running' {
+        $p = Plan @(New-TestWindow) @('c:\windows\NOTEPAD.EXE')
+        @($p.Launches).Count | Should -Be 0
+    }
+    It 'opens each folder once, ignoring case' {
+        $ws = @(
+            (New-TestWindow @{ ProcessName = 'explorer'; ExePath = 'C:\Windows\explorer.exe'; FolderPath = 'C:\Users' }),
+            (New-TestWindow @{ ProcessName = 'explorer'; ExePath = 'C:\Windows\explorer.exe'; FolderPath = 'c:\users' })
+        )
+        $p = Plan $ws @('C:\Windows\explorer.exe')
+        @($p.Launches).Count | Should -Be 1
+        $p.Launches[0].Kind | Should -Be 'Folder'
+        $p.Launches[0].Arguments | Should -Be '"C:\Users"'
+    }
+    It 'skips a folder that is already open' {
+        $w = New-TestWindow @{ ProcessName = 'explorer'; ExePath = 'C:\Windows\explorer.exe'; FolderPath = 'C:\Users' }
+        @((Plan @($w) @() @() @('C:\Users')).Launches).Count | Should -Be 0
+    }
+    It 'opens each file with its program' {
+        $w = New-TestWindow @{ ProcessName = 'winword'; ExePath = 'C:\Office\WINWORD.EXE'; Files = @('C:\a.docx', 'C:\b.docx') }
+        $p = Plan @($w) @('C:\Office\WINWORD.EXE')
+        @($p.Launches).Count | Should -Be 2
+        $p.Launches[0].Kind | Should -Be 'File'
+        $p.Launches[0].FilePath | Should -Be 'C:\Office\WINWORD.EXE'
+        $p.Launches[1].Arguments | Should -Be '"C:\b.docx"'
+    }
+    It 'launches Store apps through their app id' {
+        $w = New-TestWindow @{ ProcessName = 'applicationframehost'; AppUserModelId = 'Microsoft.WindowsCalculator_8wekyb3d8bbwe!App' }
+        $p = Plan @($w)
+        $p.Launches[0].Kind | Should -Be 'App'
+        $p.Launches[0].Arguments | Should -Be 'shell:AppsFolder\Microsoft.WindowsCalculator_8wekyb3d8bbwe!App'
+    }
+    It 'skips windows whose program could not be read, and keeps going' {
+        $ws = @((New-TestWindow @{ ExePath = $null; ProcessName = 'taskmgr' }), (New-TestWindow @{ ProcessName = 'paint'; ExePath = 'C:\mspaint.exe'; CommandLine = 'C:\mspaint.exe' }))
+        $p = Plan $ws
+        @($p.Skipped).Count | Should -Be 1
+        $p.Skipped[0].Reason | Should -Be 'Program path unreadable (elevated or protected process)'
+        @($p.Launches).Count | Should -Be 1
+    }
+}
+
+Describe 'Select-WindowMatches' {
+    It 'pairs windows of the same program by title' {
+        $saved = @((New-TestWindow @{ ZOrder = 0; Title = 'x - Notepad' }), (New-TestWindow @{ ZOrder = 1; Title = 'y - Notepad' }))
+        $live = @((New-TestWindow @{ Title = 'y - Notepad' }), (New-TestWindow @{ Title = 'x - Notepad' }),
+            (New-TestWindow @{ Title = 'z - Paint'; ProcessName = 'mspaint'; ExePath = 'C:\mspaint.exe' }))
+        $m = @(Select-WindowMatches -Saved $saved -Live $live)
+        $m.Count | Should -Be 2
+        ($m | Where-Object { $_.Saved.Title -eq 'x - Notepad' }).Live.Title | Should -Be 'x - Notepad'
+        ($m | Where-Object { $_.Saved.Title -eq 'y - Notepad' }).Live.Title | Should -Be 'y - Notepad'
+    }
+    It 'pairs every browser window even when the titles changed' {
+        $mk = { param($t) New-TestWindow @{ Title = $t; ProcessName = 'chrome'; ExePath = 'C:\chrome.exe' } }
+        $saved = @((& $mk 'a'), (& $mk 'b'), (& $mk 'c'))
+        $live = @((& $mk 'd'), (& $mk 'e'), (& $mk 'f'))
+        @(Select-WindowMatches -Saved $saved -Live $live).Count | Should -Be 3
+    }
+}
+
+Describe 'Resolve-TargetRect' {
+    BeforeAll {
+        $primary = [pscustomobject]@{ Primary = $true
+            Bounds = [pscustomobject]@{ Left = 0; Top = 0; Right = 1920; Bottom = 1080 }
+            WorkArea = [pscustomobject]@{ Left = 0; Top = 0; Right = 1920; Bottom = 1040 } }
+        function NewRect($l, $t, $r, $b) { [pscustomobject]@{ Left = $l; Top = $t; Right = $r; Bottom = $b } }
+        function AsText($x) { '{0},{1},{2},{3}' -f $x.Left, $x.Top, $x.Right, $x.Bottom }
+    }
+    It 'moves a window from a missing monitor onto the main screen' {
+        AsText (Resolve-TargetRect (NewRect 3000 100 3800 700) @($primary)) | Should -Be '40,40,840,640'
+    }
+    It 'leaves a window whose centre is on a screen alone' {
+        AsText (Resolve-TargetRect (NewRect (-500) 0 2500 2000) @($primary)) | Should -Be '-500,0,2500,2000'
+    }
+    It 'shrinks an oversized off-screen window to fit' {
+        AsText (Resolve-TargetRect (NewRect 3000 0 6000 1500) @($primary)) | Should -Be '40,40,1920,1040'
+    }
+}
